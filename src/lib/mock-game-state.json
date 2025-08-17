@@ -1,0 +1,53 @@
+{
+  "currentRound": 7,
+  "totalRounds": 12,
+  "timeLeftSeconds": 2437,
+  "totalVolume": 523.45,
+  "minPortfolio": 5.0,
+  "nextHazardSeconds": 323,
+  "volatility": "MEDIUM",
+  "bettingPool": {
+    "totalTribute": 1234,
+    "userBalance": 420,
+    "activeBets": [
+      {
+        "id": "bet-1",
+        "description": "DegenTrader to Win",
+        "amount": 523,
+        "odds": 2.3
+      },
+      {
+        "id": "bet-2",
+        "description": "YOLOApe Survives Round",
+        "amount": 156,
+        "odds": 5.1
+      },
+      {
+        "id": "bet-3",
+        "description": "Top 3 Finish: TechAnalyst",
+        "amount": 89,
+        "odds": 1.8
+      }
+    ]
+  },
+  "sponsorTiers": [
+    {
+      "name": "Gold Sponsor",
+      "minBet": 1000,
+      "nftReward": 2,
+      "icon": "🏆"
+    },
+    {
+      "name": "Silver Sponsor",
+      "minBet": 500,
+      "nftReward": 1,
+      "icon": "🥈"
+    },
+    {
+      "name": "Bronze Sponsor",
+      "minBet": 100,
+      "nftReward": 0,
+      "icon": "🥉"
+    }
+  ]
+}

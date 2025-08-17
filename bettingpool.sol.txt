@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "./interfaces/IBettingPool.sol";
+import "./interfaces/IGameManager.sol";
+import "./interfaces/IGameHook.sol";
+
+/**
+ * @title BettingPool
+ * @dev Implements IBettingPool for handling bets and sponsorships in USDC.
+ * Bets are settled efficiently without full loops to avoid DoS. House edge is applied to payouts.
+ * Sponsorships are tracked locally.
+ */
+contract BettingPool is ReentrancyGuard, Ownable, IBettingPool {
+    // Custom errors
+    error OnlyGameManager();
+    error InvalidBetAmount();
+    error InvalidAgent();
+    error SponsorshipBelowThreshold();
+    error BetNotSettled();
+    error NotBetOwner();
+    error AlreadyPaidOut();
+    error BetNotWon();
+    error NoFundsToWithdraw();
+
+    // Constants
+    uint256 public constant HOUSE_EDGE_BP = 250; // 2.5% (basis points)
+    uint256 public constant SPONSOR_THRESHOLD = 100 * 1e6; // 100 USDC (6 decimals)
+
+    // State variables
+    IERC20 public usdcToken;
+    address public gameManager;
+    uint256 private nextBetId = 1;
+    uint256 public totalPool; // Total USDC in pool
+
+    // Mappings for bets
+    mapping(uint256 => Bet) private bets; // betId => Bet
+    mapping(address => uint256[]) private userBets; // user => betIds
+    mapping(uint256 => mapping(BetType => uint256[])) private unsettledBets; // round => betType => betIds (for efficient settlement)
+    mapping(address => mapping(uint256 => mapping(BetType => uint256))) private agentBetVolume; // agent => round => betType => volume
+
+    // Mappings for sponsorship
+    mapping(address => uint256) private agentSponsorship; // agent => total sponsorship
+
+    // Events
+    event BetPlaced(
+        uint256 indexed betId, address indexed bettor, address indexed targetAgent, uint256 amount, BetType betType
+    );
+    event AgentSponsored(address indexed sponsor, address indexed agent, uint256 amount);
+    event RoundBetsSettled(uint256 indexed round);
+    event GameBetsSettled(address indexed winner);
+    event PayoutDistributed(uint256 indexed betId, address indexed bettor, uint256 amount);
+    event FundsWithdrawn(address indexed to, uint256 amount);
+
+    // Modifiers
+    modifier onlyGameManager() {
+        if (msg.sender != gameManager) revert OnlyGameManager();
+        _;
+    }
+
+    /**
+     * @dev Constructor initializes dependencies.
+     * @param _usdcToken USDC token address.
+     * @param _gameManager GameManager address.
+     */
+    constructor(address _usdcToken, address _gameManager) Ownable(msg.sender) {
+        require(_usdcToken != address(0), "Invalid USDC token address");
+        require(_gameManager != address(0), "Invalid game manager address");
+        usdcToken = IERC20(_usdcToken);
+        gameManager = _gameManager;
+    }
+
+    // Admin setters
+    function setGameManager(address _gameManager) external onlyOwner {
+        require(_gameManager != address(0), "Invalid game manager");
+        gameManager = _gameManager;
+    }
+
+    /**
+     * @dev Places a bet on an agent for a specific bet type.
+     * @param agent The agent's address.
+     * @param amount The bet amount in TRIBUTE tokens.
+     * @param betType The type of bet.
+     */
+    function placeBet(address agent, uint256 amount, BetType betType) external nonReentrant {
+        if (amount == 0) revert InvalidBetAmount();
+        if (agent == address(0)) revert InvalidAgent();
+        if (!IGameManager(gameManager).isRegisteredAgent(agent)) revert InvalidAgent();
+
+        // Transfer USDC
+        usdcToken.transferFrom(msg.sender, address(this), amount);
+
+        uint256 currentRound = IGameManager(gameManager).getCurrentRound();
+
+        // Calculate odds (after adding to volume to mitigate front-running)
+        uint256 volume = agentBetVolume[agent][currentRound][betType] + amount;
+        agentBetVolume[agent][currentRound][betType] = volume;
+        uint256 odds = calculateOdds(agent, betType);
+
+        uint256 betId = nextBetId++;
+        bets[betId] = Bet({
+            bettor: msg.sender,
+            targetAgent: agent,
+            amount: amount,
+            betType: betType,
+            odds: odds,
+            round: currentRound,
+            settled: false,
+            won: false,
+            paidOut: false
+        });
+
+        userBets[msg.sender].push(betId);
+        if (betType == BetType.WIN_GAME || betType == BetType.TOP_THREE) {
+            // These are game-long bets, so we track them globally at round 0.
+            unsettledBets[0][betType].push(betId);
+        } else {
+            // These are round-specific bets.
+            unsettledBets[currentRound][betType].push(betId);
+        }
+        totalPool += amount;
+
+        emit BetPlaced(betId, msg.sender, agent, amount, betType);
+    }
+
+    /**
+     * @dev Calculates current odds for a bet on an agent.
+     * @param agent The agent's address.
+     * @param betType The type of bet.
+     * @return odds The odds (e.g., 2400 for 24:1, divided by 100 in payouts).
+     */
+    function calculateOdds(address agent, BetType betType) public view returns (uint256) {
+        uint256 baseOdds;
+        if (betType == BetType.WIN_GAME) {
+            baseOdds = 2400; // 24:1
+        } else if (betType == BetType.SURVIVE_ROUND) {
+            baseOdds = 120; // 1.2:1
+        } else if (betType == BetType.ELIMINATION_ROUND) {
+            baseOdds = 300; // 3:1
+        } else if (betType == BetType.TOP_THREE) {
+            baseOdds = 800; // 8:1
+        } else {
+            revert("Invalid bet type");
+        }
+
+        uint256 currentRound = IGameManager(gameManager).getCurrentRound();
+        uint256 volume = agentBetVolume[agent][currentRound][betType];
+        if (volume > 0) {
+            // Adjusted formula for better calibration: reduce odds by up to 20% based on volume
+            uint256 adjustment = (volume / 1e6) * 20; // Assuming USDC decimals 6
+            if (adjustment > baseOdds / 5) adjustment = baseOdds / 5; // Cap at 20%
+            baseOdds -= adjustment;
+        }
+
+        return baseOdds;
+    }
+
+    /**
+     * @dev Sponsors an agent with TRIBUTE tokens, potentially granting benefits.
+     * @param agent The agent's address.
+     * @param amount The sponsorship amount.
+     */
+    function sponsorAgent(address agent, uint256 amount) external nonReentrant {
+        if (amount < SPONSOR_THRESHOLD) revert SponsorshipBelowThreshold();
+        if (agent == address(0)) revert InvalidAgent();
+        if (!IGameManager(gameManager).isRegisteredAgent(agent)) revert InvalidAgent();
+
+        // Transfer USDC
+        usdcToken.transferFrom(msg.sender, address(this), amount);
+
+        agentSponsorship[agent] += amount;
+
+        // Track sponsorship locally instead of minting NFTs
+        // (convert to ETH equivalent, assuming 1000 USDC = 1 ETH)
+        uint256 ethEquivalent = amount / 1000;
+
+        // Sponsorship status is now tracked locally
+        // No need to notify hook since we removed external registries
+
+        emit AgentSponsored(msg.sender, agent, amount);
+    }
+
+    /**
+     * @dev Settles bets for a completed round (called by GameManager).
+     * @param round The round number.
+     * @param eliminated List of eliminated agents in this round.
+     */
+    function settleRoundBets(uint256 round, address[] calldata eliminated) external onlyGameManager {
+        // Settle SURVIVE_ROUND and ELIMINATION_ROUND
+        _settleBetsForType(round, BetType.SURVIVE_ROUND, eliminated, false); // Survive: win if not eliminated
+        _settleBetsForType(round, BetType.ELIMINATION_ROUND, eliminated, true); // Elimination: win if eliminated
+
+        emit RoundBetsSettled(round);
+    }
+
+    /**
+     * @dev Settles end-game bets (called by GameManager).
+     * @param winner The winning agent.
+     * @param topThree The top three agents (for TOP_THREE bets).
+     */
+    function settleGameBets(address winner, address[3] calldata topThree) external onlyGameManager {
+        // Settle WIN_GAME
+        uint256[] storage winBets = unsettledBets[0][BetType.WIN_GAME];
+        for (uint256 i = 0; i < winBets.length; i++) {
+            uint256 betId = winBets[i];
+            Bet storage bet = bets[betId];
+            bet.settled = true;
+            if (bet.targetAgent == winner) {
+                bet.won = true;
+            }
+        }
+        delete unsettledBets[0][BetType.WIN_GAME];
+
+        // Settle TOP_THREE
+        uint256[] storage topBets = unsettledBets[0][BetType.TOP_THREE];
+        for (uint256 i = 0; i < topBets.length; i++) {
+            uint256 betId = topBets[i];
+            Bet storage bet = bets[betId];
+            bet.settled = true;
+            for (uint256 j = 0; j < 3; j++) {
+                if (bet.targetAgent == topThree[j]) {
+                    bet.won = true;
+                    break;
+                }
+            }
+        }
+        delete unsettledBets[0][BetType.TOP_THREE];
+
+        emit GameBetsSettled(winner);
+    }
+
+    /**
+     * @dev Internal helper to settle bets for a type in a round.
+     * @param round Round number.
+     * @param betType Bet type.
+     * @param eliminated Eliminated agents.
+     * @param winIfEliminated True for elimination bets, false for survive.
+     */
+    function _settleBetsForType(uint256 round, BetType betType, address[] calldata eliminated, bool winIfEliminated)
+        internal
+    {
+        uint256[] storage betIds = unsettledBets[round][betType];
+        for (uint256 i = 0; i < betIds.length; i++) {
+            uint256 betId = betIds[i];
+            Bet storage bet = bets[betId];
+            bet.settled = true;
+
+            bool wasEliminated = false;
+            for (uint256 j = 0; j < eliminated.length; j++) {
+                if (eliminated[j] == bet.targetAgent) {
+                    wasEliminated = true;
+                    break;
+                }
+            }
+
+            if (winIfEliminated == wasEliminated) {
+                bet.won = true;
+            }
+        }
+
+        // Clear unsettled for this type/round
+        delete unsettledBets[round][betType];
+    }
+
+    /**
+     * @dev Distributes payout for a winning bet.
+     * @param betId The bet ID.
+     */
+    function distributePayout(uint256 betId) external nonReentrant {
+        Bet storage bet = bets[betId];
+        if (bet.bettor != msg.sender) revert NotBetOwner();
+        if (!bet.settled) revert BetNotSettled();
+        if (bet.paidOut) revert AlreadyPaidOut();
+        if (!bet.won) revert BetNotWon();
+
+        bet.paidOut = true;
+
+        uint256 payout = _calculatePayout(bet.amount, bet.odds);
+        usdcToken.transfer(msg.sender, payout);
+
+        emit PayoutDistributed(betId, msg.sender, payout);
+    }
+
+    /**
+     * @dev Distributes payouts for multiple winning bets in a single transaction.
+     * @param betIds Array of bet IDs to claim.
+     */
+    function distributePayouts(uint256[] calldata betIds) external nonReentrant {
+        for (uint256 i = 0; i < betIds.length; i++) {
+            uint256 betId = betIds[i];
+            Bet storage bet = bets[betId];
+            if (bet.bettor != msg.sender) continue; // Skip invalid
+            if (!bet.settled || bet.paidOut || !bet.won) continue;
+
+            bet.paidOut = true;
+
+            uint256 payout = _calculatePayout(bet.amount, bet.odds);
+            usdcToken.transfer(msg.sender, payout);
+
+            emit PayoutDistributed(betId, msg.sender, payout);
+        }
+    }
+
+    /**
+     * @dev Internal payout calculation with house edge.
+     * @param amount Bet amount.
+     * @param odds Odds value.
+     * @return netPayout Payout after edge.
+     */
+    function _calculatePayout(uint256 amount, uint256 odds) internal pure returns (uint256) {
+        uint256 grossPayout = (amount * odds) / 100;
+        uint256 houseCut = (grossPayout * HOUSE_EDGE_BP) / 10000;
+        return grossPayout - houseCut;
+    }
+
+    /**
+     * @dev Allows owner to withdraw house fees or trapped funds.
+     * @param to Recipient address.
+     * @param amount Amount to withdraw.
+     */
+    function withdrawFunds(address to, uint256 amount) external onlyOwner {
+        if (amount == 0 || usdcToken.balanceOf(address(this)) < amount) revert NoFundsToWithdraw();
+        usdcToken.transfer(to, amount);
+        emit FundsWithdrawn(to, amount);
+    }
+
+    // View functions
+    function getBetDetails(uint256 betId) external view returns (Bet memory) {
+        return bets[betId];
+    }
+
+    function getAgentOdds(address agent, BetType betType) external view returns (uint256) {
+        return calculateOdds(agent, betType);
+    }
+
+    function getUserActiveBets(address user) external view returns (uint256[] memory) {
+        return userBets[user];
+    }
+
+    function getAgentSponsorship(address agent) external view returns (uint256) {
+        return agentSponsorship[agent];
+    }
+}
